@@ -18,11 +18,24 @@ log() {
 	echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"
 }
 
-# WAN 就绪判定：指定接口拿到 IPv4 地址（DHCP 场景开机可能较慢）
+# WAN 就绪判定：默认路由出口网卡拿到 IPv4 地址（DHCP 场景开机可能较慢）
+# 出口网卡名不固定（MT1300 为 wan、TR3000 为 eth0），按默认路由推断，兜底取 UCI
+wan_device() {
+	local dev
+	dev="$(ip route show default 2>/dev/null | awk '/^default/ {for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+	[ -n "$dev" ] || dev="$(uci -q get network.wan.device 2>/dev/null)"
+	echo "$dev"
+}
+
 wait_wan_ready() {
-	local iface="${1:-wan}" i=0
+	local dev i=0
+	dev="$(wan_device)"
+	if [ -z "$dev" ]; then
+		sleep 2
+		return 1
+	fi
 	while [ "$i" -lt 120 ]; do
-		if ip -4 addr show dev "$iface" 2>/dev/null | grep -q 'inet '; then
+		if ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
 			return 0
 		fi
 		sleep 2
@@ -41,7 +54,7 @@ control_connected() {
 }
 
 while true; do
-	if ! wait_wan_ready wan; then
+	if ! wait_wan_ready; then
 		log "WAN 未就绪，稍后重试"
 		sleep 10
 		continue
