@@ -1,8 +1,11 @@
 #!/bin/sh /etc/rc.common
 # Copyright (C) 2022 Dengfeng Liu <liu_df@qq.com>
 #
-# Overlay：修正上游把 init 段写成 type=xfrp、但 validate 查 type=xfrpc
-# 导致 disabled 永远落到默认 1、服务起不来的问题。
+# Overlay：
+# 1. 修正上游把 init 段写成 type=xfrp、但 validate 查 type=xfrpc
+#    导致 disabled 永远落到默认 1、服务起不来的问题。
+# 2. 改由 /usr/bin/xfrpc-supervise 监督运行：WAN 未就绪不启动，控制连接断开自动重连
+#    （WAN 为 DHCP 时开机可能无地址，xfrpc 首连失败后挂死不重连，会让公网隧道长期不通）。
 
 START=99
 USE_PROCD=1
@@ -85,9 +88,9 @@ start_service() {
 	config_foreach handle_xfrpc xfrpc "$conf_file"
 
 	procd_open_instance
-	procd_set_param command "$PROG" -c "$conf_file" -f -d $loglevel
+	procd_set_param command /usr/bin/xfrpc-supervise "$conf_file" "$loglevel"
 	procd_set_param file "$conf_file"
-	procd_set_param respawn
+	procd_set_param respawn 3600 5 5
 	procd_close_instance
 }
 
