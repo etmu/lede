@@ -1,0 +1,70 @@
+#!/bin/sh
+# xfrpc 监督器：保证 WAN 就绪后再拉起 xfrpc，并在控制连接断开时自动重连。
+#
+# 背景：WAN 为 DHCP 时，开机阶段可能还没拿到地址，xfrpc 首次连接失败后会一直
+# 挂住——进程既不退出也不重连，procd 的 respawn 只在进程退出时才生效，于是公网
+# 隧道长期不通（frps 侧完全看不到该客户端注册）。这里用监督循环兜底：
+#   1. 等 WAN 拿到 IPv4 地址后再启动 xfrpc；
+#   2. 周期校验到 frps 控制端口的 ESTABLISHED 连接，断了或进程退出就重启。
+#
+# 用法：xfrpc-supervise <ini 路径> [日志级别]
+# 由 /etc/init.d/xfrpc 通过 procd 拉起；本脚本自身异常退出由 procd respawn 兜底。
+
+CONF="${1:-/var/etc/xfrpc.ini}"
+LOGLEVEL="${2:-7}"
+LOG=/var/log/xfrpc.log
+
+log() {
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"
+}
+
+# WAN 就绪判定：指定接口拿到 IPv4 地址（DHCP 场景开机可能较慢）
+wait_wan_ready() {
+	local iface="${1:-wan}" i=0
+	while [ "$i" -lt 120 ]; do
+		if ip -4 addr show dev "$iface" 2>/dev/null | grep -q 'inet '; then
+			return 0
+		fi
+		sleep 2
+		i=$((i + 2))
+	done
+	return 1
+}
+
+# 控制连接是否在线：/proc/net/tcp 里是否有到 frps 端口的 ESTABLISHED 连接
+control_connected() {
+	local port hexport
+	port="$(sed -n 's/^server_port[[:space:]]*=[[:space:]]*//p' "$CONF" 2>/dev/null | head -1 | tr -d ' \r')"
+	[ -n "$port" ] || return 1
+	hexport="$(printf '%04X' "$port")"
+	awk -v p=":$hexport" '$3 ~ p"$" && $4 == "01" { found=1 } END { exit !found }' /proc/net/tcp
+}
+
+while true; do
+	if ! wait_wan_ready wan; then
+		log "WAN 未就绪，稍后重试"
+		sleep 10
+		continue
+	fi
+
+	log "启动 xfrpc（配置 $CONF）"
+	/usr/bin/xfrpc -c "$CONF" -f -d "$LOGLEVEL" >> "$LOG" 2>&1 &
+	pid=$!
+
+	# 监督：进程退出、或持续 60s 没有控制连接 → 结束本轮并重启
+	miss=0
+	while kill -0 "$pid" 2>/dev/null; do
+		sleep 15
+		if control_connected; then
+			miss=0
+		else
+			miss=$((miss + 15))
+			[ "$miss" -ge 60 ] && break
+		fi
+	done
+
+	log "xfrpc 退出或控制连接中断，准备重启（pid=$pid）"
+	kill "$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	sleep 5
+done
